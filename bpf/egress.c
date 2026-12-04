@@ -50,6 +50,47 @@ static inline int mangle_data(struct __sk_buff* skb, __u16 offset, __be32* csum_
   return TC_ACT_OK;
 }
 
+// Expand headroom before L4 without moving payload bytes.
+static __noinline int expand_header_data(struct __sk_buff* skb, __u32 base_ip_end, __u32 ip_end,
+                                         __be32* csum_diff, __u32 padding_len) {
+  size_t reserve_len = TCP_UDP_HEADER_DIFF + padding_len;
+  try_shot(bpf_skb_adjust_room(skb, reserve_len, BPF_ADJ_ROOM_NET, BPF_F_ADJ_ROOM_NO_CSUM_RESET));
+
+  // BPF_ADJ_ROOM_NET only shifts the fixed 20B/40B base IP header; move any IPv4 options or
+  // IPv6 extension headers forward so the gap opens right before L4.
+  if (unlikely(ip_end > base_ip_end)) {
+    __u32 extra_ip_len = ip_end - base_ip_end;
+    barrier_var(extra_ip_len);
+    if (unlikely(extra_ip_len > 64)) return TC_ACT_SHOT;
+    bpf_gt0_hack1(extra_ip_len);
+    __u8 opt_buf[64] = {};
+    try_shot(bpf_skb_load_bytes(skb, base_ip_end + reserve_len, opt_buf, extra_ip_len));
+    try_shot(bpf_skb_store_bytes(skb, base_ip_end, opt_buf, extra_ip_len, 0));
+  }
+
+  if (padding_len > 0) {
+    padding_len = min(padding_len, (unsigned int)MAX_PADDING_LEN);
+    barrier_var(padding_len);
+    bpf_gt0_hack2(padding_len);
+
+    __u32 pad_buf[(MAX_PADDING_LEN + 4) / 4] = {};
+    __u8* buf = (__u8*)pad_buf;
+    for (size_t i = 0; i < padding_len / 4 + !!(padding_len % 4); i++)
+      pad_buf[i] = bpf_get_prandom_u32();
+    // HACK: prevent usage of __builtin_memset against variable size
+    switch (padding_len % 4) {
+      case 1: buf[padding_len + 2] = 0; fallthrough;
+      case 2: buf[padding_len + 1] = 0; fallthrough;
+      case 3: buf[padding_len + 0] = 0; fallthrough;
+      default: break;
+    }
+    *csum_diff = bpf_csum_diff(NULL, 0, (__be32*)pad_buf, round_to_mul(padding_len, 4), *csum_diff);
+    try_shot(bpf_skb_store_bytes(skb, ip_end + sizeof(struct tcphdr), buf, padding_len, 0));
+  }
+
+  return TC_ACT_OK;
+}
+
 static inline void update_tcp_header(struct tcphdr* tcp, __u16 tcp_payload_len, __u32 seq,
                                      __u32 ack_seq, __u16 window) {
   tcp->seq = htonl(seq);
@@ -110,6 +151,7 @@ int egress_handler(struct __sk_buff* skb) {
   }
 
   if (ip_proto != IPPROTO_UDP) return TC_ACT_OK;
+  bool is_ipv4 = ipv4 != NULL;
   decl_ok(struct udphdr, udp, ip_end, skb);
 
   __u64 tstamp = bpf_ktime_get_boot_ns();
@@ -210,6 +252,7 @@ int egress_handler(struct __sk_buff* skb) {
   }
   // Actual window field in TCP header
   __u16 window = conn->settings.max_window ? 0xffff : (conn->window >> WINDOW_SCALE);
+  bool expand_header = conn->settings.expand_header;
   bpf_spin_unlock(&conn->lock);
 
   size_t reserve_len = TCP_UDP_HEADER_DIFF + padding;
@@ -228,8 +271,15 @@ int egress_handler(struct __sk_buff* skb) {
   }
 
   __be32 csum_diff = 0;
-  try_tc(mangle_data(skb, ip_end + sizeof(*udp), &csum_diff, padding));
+  if (expand_header) {
+    __u32 base_ip_end = l2_end + (is_ipv4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    try_tc(expand_header_data(skb, base_ip_end, ip_end, &csum_diff, padding));
+  } else {
+    try_tc(mangle_data(skb, ip_end + sizeof(*udp), &csum_diff, padding));
+  }
   decl_shot(struct tcphdr, tcp, ip_end, skb);
+  tcp->source = old_udp.source;
+  tcp->dest = old_udp.dest;
   update_tcp_header(tcp, payload_len, seq, ack_seq, window);
 
   __u32 csum_off = ip_end + offsetof(struct tcphdr, check);
@@ -248,7 +298,7 @@ int egress_handler(struct __sk_buff* skb) {
   csum_diff = bpf_csum_diff((__be32*)&old_ph, sizeof(old_ph), (__be32*)&new_ph, sizeof(new_ph), 0);
   bpf_l4_csum_replace(skb, csum_off, 0, csum_diff, BPF_F_PSEUDO_HDR);
 
-  mimic_change_csum_offset(skb, IPPROTO_TCP);
+  mimic_change_csum_offset(skb, MIMIC_CSUM_ARG(IPPROTO_TCP, expand_header ? reserve_len : 0));
 
   return TC_ACT_OK;
 }

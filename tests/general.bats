@@ -64,6 +64,14 @@ _test_random_traffic() {
   _test_random_traffic v6
 }
 
+@test "test Mimic with expand_header against random UDP traffic (IPv4)" {
+  MIMIC_TEST_EXTRA_ARGS="-E" _test_random_traffic v4
+}
+
+@test "test Mimic with expand_header against random UDP traffic (IPv6)" {
+  MIMIC_TEST_EXTRA_ARGS="-E" _test_random_traffic v6
+}
+
 _test_packet_buffer() {
   setup_mimic_socat "$1"
 

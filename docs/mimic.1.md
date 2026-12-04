@@ -50,6 +50,9 @@
 `-W, --max-window`
 : Always use maximum window size in TCP packets.
 
+`-E, --expand-header`
+: Expand packet header before L4 instead of moving UDP payload head bytes to the tail. Both peers must use the same mode. Explicit `padding` must be even when enabled, while `padding=random` automatically rounds down to even lengths.
+
 `-F, --file=PATH`
 : Load configuration from file
 
@@ -79,6 +82,7 @@ Additionally, settings that overrides global ones can be appended to the back of
     local=[fd42:d42:d42:d42::1]:20001,keepalive=60:1:3:1000
     remote=169.254.42.1:11451,handshake=3:3,keepalive=:1::
     local=192.0.2.1:4242,padding=8
+    local=0.0.0.0:51820,expand_header=true
 
 ### Handshake and Keepalive Parameters
 
@@ -125,7 +129,7 @@ See **/usr/share/doc/mimic/eth0.conf.example** for detailed examples.
 `log.verbosity`
 : Controls how much information should be printed. Log level equal to or higher (in number) than log verbosity will be discarded. Both number and string matching log levels are accepted. Number must be greater than or equal to 0. Defaults to info (2). Available levels are: 0 - error (cannot be discarded), 1 - warn, 2 - info, 3 - debug, 4 - trace.
 
-`link_type`, `xdp_mode`, `use_libxdp`, `handshake`, `keepalive`, `padding`, `max_window`
+`link_type`, `xdp_mode`, `use_libxdp`, `handshake`, `keepalive`, `padding`, `max_window`, `expand_header`
 : See [**OPTIONS**](#options).
 
 `filter`

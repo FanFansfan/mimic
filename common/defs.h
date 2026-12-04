@@ -284,8 +284,9 @@ struct filter_settings {
       } keepalive, k; };
       __s16 padding;
       __s16 max_window;
+      __s16 expand_header;
     };
-    __s16 array[8];
+    __s16 array[9];
   };
 };
 // clang-format on
@@ -304,10 +305,11 @@ static const struct filter_settings DEFAULT_SETTINGS = {
   .keepalive.array = {180, 10, 3, 600},
   .padding = 0,
   .max_window = false,
+  .expand_header = false,
 };
 
 static const struct filter_settings FALLBACK_SETTINGS = {
-  .array = {-1, -1, -1, -1, -1, -1, -1, -1},
+  .array = {-1, -1, -1, -1, -1, -1, -1, -1, -1},
 };
 
 static inline void filter_settings_apply(struct filter_settings* local,
@@ -394,8 +396,10 @@ static __always_inline __u32 conn_cooldown_display(struct connection* conn) {
 }
 
 static __always_inline __u32 conn_padding(struct connection* conn, __u32 seq, __u32 ack_seq) {
-  return conn->settings.padding == PADDING_RANDOM ? (seq + ack_seq) % 11
-                                                  : (__u32)conn->settings.padding;
+  __u32 padding = conn->settings.padding == PADDING_RANDOM ? (seq + ack_seq) % 11
+                                                           : (__u32)conn->settings.padding;
+  if (conn->settings.expand_header) padding &= ~1u;
+  return padding;
 }
 
 static __always_inline __be32 conn_max_window(struct connection* conn) {

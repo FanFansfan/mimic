@@ -115,7 +115,8 @@ static int bpf_skb_change_proto_ret_handler(struct kretprobe_instance* ri, struc
     "mimic: bpf_skb_change_proto with magic flag called, skb->csum_offset changed from %d ",
     params->skb->csum_offset);
   regs_set_return_value(regs, change_csum_offset(params->skb, params->proto));
-  printk_once(KERN_CONT "to %d\n", params->skb->csum_offset);
+  printk_once(KERN_CONT "to %d (csum_start=%u)\n", params->skb->csum_offset,
+              params->skb->csum_start);
   return 0;
 }
 NOKPROBE_SYMBOL(bpf_skb_change_proto_ret_handler);

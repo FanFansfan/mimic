@@ -64,6 +64,8 @@ static const struct argp_option options[] = {
   {"padding", 'p', N_("bytes"), 0,
    N_("Padding size appended to each packet. Pass 'random' to use random padding."), 2},
   {"max-window", 'W', NULL, 0, N_("Always use maximum window size in TCP packets"), 2},
+  {"expand-header", 'E', NULL, 0,
+   N_("Expand packet header instead of moving payload head to tail"), 2},
   {"file", 'F', N_("PATH"), 0, N_("Load configuration from file"), 3},
   {"check", 0xffff, NULL, 0, N_("Check if Mimic could be deployed, and exit"), 4},
   {},
@@ -88,6 +90,7 @@ static inline error_t args_parse_opt(int key, char* arg, struct argp_state* stat
     case 'k': try(parse_keepalive(arg, &args->gsettings.keepalive)); break;
     case 'p': try(parse_padding(arg, &args->gsettings.padding)); break;
     case 'W': args->gsettings.max_window = true; break;
+    case 'E': args->gsettings.expand_header = true; break;
     case 'F': args->file = arg; break;
     case 0xffff: args->check = true; break;
     case ARGP_KEY_ARG:
@@ -646,6 +649,11 @@ static inline int run_bpf(struct run_args* args, int lock_fd, const char* ifname
   unsigned int wildcards_len = 0;
   for (struct filter_node* i = args->filters.head; i; i = i->next) {
     filter_settings_apply(&i->info.settings, &args->gsettings);
+    if (i->info.settings.expand_header && i->info.settings.padding > 0 &&
+        i->info.settings.padding % 2 != 0) {
+      cleanup(-EINVAL, _("odd padding (%d) is not supported with expand_header"),
+              i->info.settings.padding);
+    }
     if (ip_is_wildcard(&i->filter.ip) && i->filter.origin == O_LOCAL) {
       assert(wildcards_len < args->wildcard_count);
       wildcards[wildcards_len++] = i;

@@ -51,6 +51,38 @@ static inline int restore_data(struct xdp_md* xdp, __u16 offset, __u32 buf_len, 
   return XDP_PASS;
 }
 
+// Shrink header from the front by shifting [L2][L3] right and adjusting xdp->data.
+static __noinline int shrink_header_data(struct xdp_md* xdp, __u32 ip_end, __u32 tcp_opt_len,
+                                         __u32 padding_len, __be32* csum_diff) {
+  __u32 buf[32] = {};
+  size_t strip_len = TCP_UDP_HEADER_DIFF + tcp_opt_len + padding_len;
+
+  if (unlikely(tcp_opt_len >= 4 && tcp_opt_len <= 40)) {
+    barrier_var(tcp_opt_len);
+    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr), buf, tcp_opt_len));
+    *csum_diff = bpf_csum_diff((__be32*)buf, tcp_opt_len, NULL, 0, *csum_diff);
+  }
+
+  if (padding_len > 0) {
+    padding_len = min(padding_len, (unsigned int)MAX_PADDING_LEN);
+    barrier_var(padding_len);
+    bpf_gt0_hack2(padding_len);
+    __builtin_memset(buf, 0, MAX_PADDING_LEN + 4);
+    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr) + tcp_opt_len, buf, padding_len));
+    *csum_diff =
+      bpf_csum_diff((__be32*)buf, round_to_mul(padding_len, 4), NULL, 0, *csum_diff);
+  }
+
+  if (unlikely(ip_end < sizeof(struct iphdr))) return XDP_DROP;
+  barrier_var(ip_end);
+  if (unlikely(ip_end > sizeof(buf))) return XDP_DROP;
+
+  try_drop(bpf_xdp_load_bytes(xdp, 0, buf, ip_end));
+  try_drop(bpf_xdp_store_bytes(xdp, strip_len, buf, ip_end));
+  try_drop(bpf_xdp_adjust_head(xdp, (int)strip_len));
+  return XDP_PASS;
+}
+
 static __always_inline __u32 next_ack_seq(struct tcphdr* tcp, __u16 payload_len) {
   return ntohl(tcp->seq) + payload_len + tcp->syn;
 }
@@ -415,7 +447,12 @@ int ingress_handler(struct xdp_md* xdp) {
   if (will_drop) return XDP_DROP;
 
   __u32 padding = conn_padding(conn, ntohl(tcp->seq), ntohl(tcp->ack_seq));
-  size_t reserve_len = TCP_UDP_HEADER_DIFF + padding;
+  bool expand_header = conn->settings.expand_header;
+  __u32 tcp_hdr_len = tcp->doff << 2;
+  if (unlikely(tcp_hdr_len < sizeof(*tcp) || tcp_hdr_len > 60)) return XDP_DROP;
+  __u32 tcp_opt_len = expand_header ? tcp_hdr_len - sizeof(*tcp) : 0;
+  size_t reserve_len = TCP_UDP_HEADER_DIFF + tcp_opt_len + padding;
+  if (unlikely(ip_payload_len < sizeof(struct udphdr) + reserve_len)) return XDP_DROP;
   if (ipv4) {
     __be16 old_len = ipv4->tot_len;
     __be16 new_len = htons(ntohs(old_len) - reserve_len);
@@ -436,8 +473,14 @@ int ingress_handler(struct xdp_md* xdp) {
   __u32 csum = (__u16)~ntohs(tcp->check);
 
   __be32 csum_diff = 0;
-  try_xdp(restore_data(xdp, ip_end + sizeof(*tcp), ip_end + ip_payload_len, &csum_diff, padding));
+  if (expand_header) {
+    try_xdp(shrink_header_data(xdp, ip_end, tcp_opt_len, padding, &csum_diff));
+  } else {
+    try_xdp(restore_data(xdp, ip_end + sizeof(*tcp), ip_end + ip_payload_len, &csum_diff, padding));
+  }
   decl_drop(struct udphdr, udp, ip_end, xdp);
+  udp->source = old_tcp.source;
+  udp->dest = old_tcp.dest;
   csum += u32_fold(ntohl(csum_diff));
 
   __u16 udp_len = ip_payload_len - reserve_len;
