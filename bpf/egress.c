@@ -53,6 +53,7 @@ static inline int mangle_data(struct __sk_buff* skb, __u16 offset, __be32* csum_
 // Expand headroom before L4 without moving payload bytes.
 static __noinline int expand_header_data(struct __sk_buff* skb, __u32 base_ip_end, __u32 ip_end,
                                          __be32* csum_diff, __u32 padding_len) {
+  if (unlikely(padding_len > MAX_PADDING_LEN)) return TC_ACT_SHOT;
   size_t reserve_len = TCP_UDP_HEADER_DIFF + padding_len;
   try_shot(bpf_skb_adjust_room(skb, reserve_len, BPF_ADJ_ROOM_NET, BPF_F_ADJ_ROOM_NO_CSUM_RESET));
 
@@ -69,23 +70,27 @@ static __noinline int expand_header_data(struct __sk_buff* skb, __u32 base_ip_en
   }
 
   if (padding_len > 0) {
-    padding_len = min(padding_len, (unsigned int)MAX_PADDING_LEN);
-    barrier_var(padding_len);
-    bpf_gt0_hack2(padding_len);
+    __u32 pad_len = padding_len;
+    barrier_var(pad_len);
+    if (unlikely(pad_len > MAX_PADDING_LEN)) return TC_ACT_SHOT;
+    bpf_gt0_hack2(pad_len);
 
     __u32 pad_buf[(MAX_PADDING_LEN + 4) / 4] = {};
     __u8* buf = (__u8*)pad_buf;
-    for (size_t i = 0; i < padding_len / 4 + !!(padding_len % 4); i++)
+    for (size_t i = 0; i < pad_len / 4 + !!(pad_len % 4); i++)
       pad_buf[i] = bpf_get_prandom_u32();
     // HACK: prevent usage of __builtin_memset against variable size
-    switch (padding_len % 4) {
-      case 1: buf[padding_len + 2] = 0; fallthrough;
-      case 2: buf[padding_len + 1] = 0; fallthrough;
-      case 3: buf[padding_len + 0] = 0; fallthrough;
+    switch (pad_len % 4) {
+      case 1: buf[pad_len + 2] = 0; fallthrough;
+      case 2: buf[pad_len + 1] = 0; fallthrough;
+      case 3: buf[pad_len + 0] = 0; fallthrough;
       default: break;
     }
-    *csum_diff = bpf_csum_diff(NULL, 0, (__be32*)pad_buf, round_to_mul(padding_len, 4), *csum_diff);
-    try_shot(bpf_skb_store_bytes(skb, ip_end + sizeof(struct tcphdr), buf, padding_len, 0));
+    __u32 csum_len = round_to_mul(pad_len, 4);
+    barrier_var(csum_len);
+    if (unlikely(csum_len > MAX_PADDING_LEN)) return TC_ACT_SHOT;
+    *csum_diff = bpf_csum_diff(NULL, 0, (__be32*)pad_buf, csum_len, *csum_diff);
+    try_shot(bpf_skb_store_bytes(skb, ip_end + sizeof(struct tcphdr), buf, pad_len, 0));
   }
 
   return TC_ACT_OK;

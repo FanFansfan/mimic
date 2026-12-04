@@ -55,22 +55,30 @@ static inline int restore_data(struct xdp_md* xdp, __u16 offset, __u32 buf_len, 
 static __noinline int shrink_header_data(struct xdp_md* xdp, __u32 ip_end, __u32 tcp_opt_len,
                                          __u32 padding_len, __be32* csum_diff) {
   __u32 buf[32] = {};
+  if (unlikely(padding_len > MAX_PADDING_LEN)) return XDP_DROP;
   size_t strip_len = TCP_UDP_HEADER_DIFF + tcp_opt_len + padding_len;
 
-  if (unlikely(tcp_opt_len >= 4 && tcp_opt_len <= 40)) {
-    barrier_var(tcp_opt_len);
-    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr), buf, tcp_opt_len));
-    *csum_diff = bpf_csum_diff((__be32*)buf, tcp_opt_len, NULL, 0, *csum_diff);
+  if (unlikely(tcp_opt_len >= 4)) {
+    __u32 opt_len = tcp_opt_len & ~3u;
+    barrier_var(opt_len);
+    if (unlikely(opt_len < 4)) return XDP_DROP;
+    barrier_var(opt_len);
+    if (unlikely(opt_len > 40)) return XDP_DROP;
+    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr), buf, opt_len));
+    *csum_diff = bpf_csum_diff((__be32*)buf, opt_len, NULL, 0, *csum_diff);
   }
 
   if (padding_len > 0) {
-    padding_len = min(padding_len, (unsigned int)MAX_PADDING_LEN);
-    barrier_var(padding_len);
-    bpf_gt0_hack2(padding_len);
+    __u32 pad_len = padding_len;
+    barrier_var(pad_len);
+    if (unlikely(pad_len > MAX_PADDING_LEN)) return XDP_DROP;
+    bpf_gt0_hack2(pad_len);
     __builtin_memset(buf, 0, MAX_PADDING_LEN + 4);
-    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr) + tcp_opt_len, buf, padding_len));
-    *csum_diff =
-      bpf_csum_diff((__be32*)buf, round_to_mul(padding_len, 4), NULL, 0, *csum_diff);
+    try_drop(bpf_xdp_load_bytes(xdp, ip_end + sizeof(struct tcphdr) + tcp_opt_len, buf, pad_len));
+    __u32 csum_len = round_to_mul(pad_len, 4);
+    barrier_var(csum_len);
+    if (unlikely(csum_len > MAX_PADDING_LEN)) return XDP_DROP;
+    *csum_diff = bpf_csum_diff((__be32*)buf, csum_len, NULL, 0, *csum_diff);
   }
 
   if (unlikely(ip_end < sizeof(struct iphdr))) return XDP_DROP;
